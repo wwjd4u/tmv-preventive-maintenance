@@ -50,6 +50,8 @@ db.exec(`
 
 // ---- migration: seed from existing JSON files on first run only ----
 function seedFromJSON() {
+  // Tests use a throwaway DB and must not inherit local runtime data.
+  if (process.env.TMV_SKIP_SEED === '1') return;
   const count = db.prepare('SELECT COUNT(*) AS c FROM assignments').get().c;
   const readJSON = (f) => {
     try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; }

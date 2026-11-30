@@ -60,8 +60,12 @@ async function generate(){
     const fingerprint=JSON.stringify(payload);
     if(draft.pending?.fingerprint!==fingerprint)draft.pending={fingerprint,requestId:crypto.randomUUID()};
     persist();
-    const response=await fetch('/api/work-orders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...payload,requestId:draft.pending.requestId})});
+    const authToken=sessionStorage.getItem('tmv_auth_token')||'';
+    const headers={'Content-Type':'application/json'};
+    if(authToken)headers.Authorization='Bearer '+authToken;
+    const response=await fetch('/api/work-orders',{method:'POST',headers,body:JSON.stringify({...payload,requestId:draft.pending.requestId})});
     const data=await response.json();
+    if(response.status===401)throw new Error('You are not signed in (or your sign-in expired). Go back to the main page, sign in as a Superuser or Manager, then retry.');
     if(!response.ok)throw new Error(data.error||'Unable to save work order');
     draft.savedId=data.assignment.id;
     try{persist();}catch(_){}

@@ -106,6 +106,7 @@ function showWorkOrder(assignment) {
   out.append(note,report,actions);
 }
 function assignAndGenerateReport() {
+  if(typeof isAdmin==='function' && !isAdmin()){ dispatchNotice('Only a Superuser or Manager can assign work.'); return; }
   const values=dispatchValues();
   if(!values.tmv||!values.technician||!values.location||!values.date){dispatchNotice('Select a TMV technician, district and date first.');return;}
   try {
@@ -116,9 +117,10 @@ function assignAndGenerateReport() {
   } catch(error) { showErr('Unable to open the work order. Enable browser session storage and try again. '+error.message); }
 }
 async function loadDemoFromToolbar(button){
+  if(typeof isAdmin==='function' && !isAdmin()){ showErr('Only a Superuser or Manager can load demo work orders.'); return; }
   button.disabled=true;
   try{
-    const response=await fetch('/api/assignments/demo',{method:'POST'}),data=await response.json();
+    const response=await fetch('/api/assignments/demo',{method:'POST',headers:appAuthHeaders()}),data=await response.json();
     if(!response.ok)throw new Error(data.error||'Unable to load demo work orders');
     await loadAssignments();buildTracker();buildTechFilter();buildTmvGrid();dispatchNotice('Loaded '+data.created.length+' demo work orders.');
   }catch(error){showErr(error.message);}finally{button.disabled=false;}
