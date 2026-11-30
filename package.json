@@ -3,7 +3,11 @@
   "version": "1.0.0",
   "private": true,
   "main": "api-server.js",
+  "scripts": {
+    "start": "node api-server.js",
+    "test": "node --test test/**/*.test.js"
+  },
   "dependencies": {
-    "better-sqlite3": "^11.10.0"
+    "better-sqlite3": "^12.11.1"
   }
 }

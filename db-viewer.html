@@ -468,6 +468,11 @@ function doLogin(){
   fetch('/api/login', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({username:u,password:p}) })
     .then(r => r.json())
     .then(d => {
+      if(d.token && d.role !== 'superuser' && d.role !== 'manager'){
+        fetch('/api/logout', { method:'POST', headers:{'Authorization':'Bearer '+d.token} }).catch(function(){});
+        document.getElementById('loginErr').textContent = 'Task.db is for Superusers and Managers only. Technicians use Field Work Orders at /tech.';
+        return;
+      }
       if(d.token){ token = d.token; currentRole = d.role || ''; currentUserName = d.name || ''; currentAuthSource = d.authSource || 'account'; if(d.idleMinutes) DB_AUTH_IDLE_MS=Math.max(15,Number(d.idleMinutes))*60*1000; dbAuthLastActivity=Date.now(); sessionStorage.setItem('tmv_auth_token', token); sessionStorage.setItem('tmv_auth_role', currentRole); sessionStorage.setItem('tmv_auth_name', currentUserName); document.getElementById('loginOverlay').style.display='none'; applyRoleUi(); loadData(); }
       else document.getElementById('loginErr').textContent = d.error || 'Invalid credentials';
     })
@@ -481,6 +486,10 @@ function doLogin(){
   fetch('/api/session', { headers:{'Authorization':'Bearer '+shared} })
     .then(function(r){ if(!r.ok) throw new Error('expired'); return r.json(); })
     .then(function(d){
+      if(d.role !== 'superuser' && d.role !== 'manager'){
+        document.getElementById('loginErr').textContent = 'Task.db is for Superusers and Managers only.';
+        return;
+      }
       token = shared; currentRole = d.role || ''; currentUserName = d.name || ''; currentAuthSource = d.authSource || 'account'; if(d.idleMinutes) DB_AUTH_IDLE_MS=Math.max(15,Number(d.idleMinutes))*60*1000; dbAuthLastActivity=Date.now();
       document.getElementById('loginOverlay').style.display='none';
       applyRoleUi(); loadData();
@@ -549,10 +558,10 @@ function renderUserRoles(users){
   if(!box) return;
   if(!users.length){ box.innerHTML='<div class="empty">No users configured.</div>'; return; }
   box.innerHTML = users.map(function(u){
-    var locked = !!u.recovery;
+    var locked = !!u.recovery || !!u.locked;
     var label = u.name || u.username || 'Unnamed user';
     var login = u.username ? '<div style="font-size:12px;color:#777">'+esc(u.username)+'</div>' : '<div style="font-size:12px;color:#a16207">No login username</div>';
-    var note = locked ? '<div style="font-size:11px;color:#777;margin-top:3px">Emergency recovery account — role locked</div>' : (!u.loginReady && u.role!=='technician' ? '<div style="font-size:11px;color:#b45309;margin-top:3px">Login password still needs to be set</div>' : '');
+    var note = locked ? '<div style="font-size:11px;color:#777;margin-top:3px">'+(u.recovery ? 'Emergency recovery account — role locked' : 'Only the Recovery Superuser can change another Superuser')+'</div>' : (!u.loginReady && u.role!=='technician' ? '<div style="font-size:11px;color:#b45309;margin-top:3px">Login password still needs to be set</div>' : '');
     return '<div class="user-role-row">'+
       '<div><b>'+esc(label)+'</b>'+login+note+'</div>'+
       '<select class="msel" id="roleSel_'+encodeURIComponent(u.role+'|'+u.key)+'" '+(locked?'disabled':'')+'>'+
@@ -653,6 +662,30 @@ function applyRoleUi(){
     document.querySelectorAll('[onclick="'+call+'"]').forEach(function(el){ el.style.display = manager ? 'none' : ''; });
   });
   // Technician delete remains available to Managers by design.
+  // Superusers block is for Superusers only.
+  var suSel = document.getElementById('selSu');
+  var suBlock = suSel ? suSel.closest('section') : null;
+  if(suBlock) suBlock.style.display = currentRole === 'superuser' ? '' : 'none';
+  // Only a Superuser may add, edit, reset, or remove Managers.
+  ['mgrName','mgrUser','mgrEmail','mgrPhone','mgrDistrict','mgrPass','mgrPassConfirm','newMgr'].forEach(function(id){
+    var e = document.getElementById(id); if(e) e.disabled = manager;
+  });
+  ['saveMgr()','addMgr()'].forEach(function(call){
+    document.querySelectorAll('[onclick="'+call+'"]').forEach(function(el){ el.style.display = manager ? 'none' : ''; });
+  });
+  var mgrNote = document.getElementById('mgrRoleNote');
+  if(!mgrNote){
+    var mgrSel = document.getElementById('selMgr');
+    var mgrBlock = mgrSel ? mgrSel.closest('section') : null;
+    if(mgrBlock){
+      mgrNote = document.createElement('div');
+      mgrNote.id = 'mgrRoleNote';
+      mgrNote.style.cssText = 'font-size:12px;color:#777;margin:9px 0';
+      mgrNote.textContent = 'Only a Superuser can add, edit, reset, or remove Managers.';
+      mgrBlock.appendChild(mgrNote);
+    }
+  }
+  if(mgrNote) mgrNote.style.display = manager ? '' : 'none';
 }
 
 /* LOAD DATA */
@@ -662,7 +695,7 @@ function loadData(){
     .then(d => {
       if(d.error){ alert(d.error); return; }
       dbData = d;
-      if(d.auth && d.auth.role){ currentRole = d.auth.role; currentUserName = d.auth.name || currentUserName; }
+      if(d.auth && d.auth.role){ currentRole = d.auth.role; currentUserName = d.auth.name || currentUserName; if(d.auth.authSource) currentAuthSource = d.auth.authSource; }
       applyRoleUi();
       try { renderStats(); } catch(e){ console.error('renderStats', e); }
       try { renderAssignments(); } catch(e){ console.error('renderAssignments', e); }
@@ -1102,6 +1135,12 @@ function saveSu(){
   var sel=document.getElementById('selSu');
   var i=parseInt(sel && sel.value,10);
   var creating=isNaN(i);
+  if(!creating){
+    var suTarget=cfg.superusers[i];
+    if(suTarget && typeof suTarget==='object' && suTarget._canEdit===false){
+      alert('Only the Recovery Superuser can change another Superuser\'s account. You can still edit your own.'); return;
+    }
+  }
 
   var name=document.getElementById('suName').value.trim();
   var username=document.getElementById('suUser').value.trim();
@@ -1383,6 +1422,7 @@ function addMgr(){
 }
 
 function saveMgr(){
+  if(currentRole !== 'superuser'){ alert('Only a Superuser can add, edit, or reset Managers.'); return; }
   var cfg = dbData.config || {};
   cfg.managers = Array.isArray(cfg.managers) ? cfg.managers : [];
 
@@ -1462,9 +1502,25 @@ function deleteMgr(){
   if(isNaN(i)) return;
   var m = mgrObj(i);
   if(!m) return;
+  if(currentRole !== 'superuser'){ alert('Only a Superuser can remove Managers.'); return; }
   if(!confirm('Remove manager "' + (m.name||m.username) + '"? They will lose admin access.')) return;
-  cfg.managers.splice(i,1);
-  saveConfigArray('managers', cfg.managers);
+  // Saved through the Superuser-only Managers endpoint (PUT /api/config ignores account lists).
+  var remaining = cfg.managers.filter(function(_, idx){ return idx !== i; });
+  fetch('/api/managers', {
+    method:'PUT',
+    headers:Object.assign({'Content-Type':'application/json'}, authHdr()),
+    body:JSON.stringify({ managers:remaining.map(function(raw){
+      var x=typeof raw==='string'?{name:raw,username:raw}:raw;
+      return { name:x.name||'', username:x.username||'', email:x.email||'', phone:x.phone||'', district:x.district||'', password:'' };
+    }) })
+  })
+  .then(function(r){ return r.json().then(function(d){ return {ok:r.ok,d:d}; }); })
+  .then(function(x){
+    if(!x.ok) throw new Error((x.d&&x.d.error)||'Manager remove failed');
+    loadData();
+    showSaved('mgrStatus');
+  })
+  .catch(function(e){ alert(e.message||'Manager remove failed'); loadData(); });
 }
 
 /* ---- Categories (checklist sections) — expandable cards ---- */
@@ -1690,8 +1746,9 @@ function saveConfigArray(key, value){
   cfg[key] = value;
   var patch = {}; patch[key] = value;
   fetch('/api/config', { method:'PUT', headers:{...authHdr(),'Content-Type':'application/json'}, body:JSON.stringify(patch) })
+    .then(function(r){ return r.json().catch(function(){ return {}; }).then(function(d){ if(!r.ok) throw new Error(d.error || ('HTTP '+r.status)); }); })
     .then(function(){ loadData(); showSaved(); })
-    .catch(function(){ alert('Update failed'); });
+    .catch(function(e){ alert('Update failed: '+((e&&e.message)||e)); loadData(); });
 }
 
 function populateConfig(){
@@ -1706,6 +1763,7 @@ function saveConfig(){
     unitOptions: document.getElementById('cfgUnits').value.split('\n').map(function(s){return s.trim()}).filter(Boolean),
   };
   fetch('/api/config', { method:'PUT', headers:{...authHdr(),'Content-Type':'application/json'}, body:JSON.stringify(cfg) })
+    .then(function(r){ return r.json().catch(function(){ return {}; }).then(function(d){ if(!r.ok) throw new Error(d.error || ('HTTP '+r.status)); }); })
     .then(function(){ document.getElementById('cfgStatus').textContent='Saved!'; setTimeout(function(){document.getElementById('cfgStatus').textContent='';},2000); loadData(); })
     .catch(function(){ alert('Save failed'); });
 }

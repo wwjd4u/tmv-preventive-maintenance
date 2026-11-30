@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
-<head>
+<head  > 
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Work Order · CUDD PM</title>
@@ -187,7 +187,10 @@ async function sendSms(btn){
   try{ var cr=await fetch('/api/config'); if(cr.ok) cfg=await cr.json(); }catch(e){}
   if(!cfg.technicians){ try{ var cf=await fetch('/config.json'); if(cf.ok) cfg=await cf.json(); }catch(e){} }
   try{
-    var r=await fetch('/api/assignments/'+encodeURIComponent(id));
+    var authToken=sessionStorage.getItem('tmv_auth_token')||'';
+    var r=await fetch('/api/assignments/'+encodeURIComponent(id), { headers: authToken ? {'Authorization':'Bearer '+authToken} : {} });
+    if(r.status===401){ root.innerHTML='<p class="err">Sign in required. Sign in on the <a href="/">main app</a> (or <a href="/tech">Field Work Orders</a> for technicians), then reopen this work order.</p>'; return; }
+    if(r.status===403){ root.innerHTML='<p class="err">This work order is assigned to another technician.</p>'; return; }
     if(!r.ok){ root.innerHTML='<p class="err">Work order not found (HTTP '+r.status+').</p>'; return; }
     var d=await r.json();
     var a=d.assignment; if(!a){ root.innerHTML='<p class="err">Empty work order.</p>'; return; }

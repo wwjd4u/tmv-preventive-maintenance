@@ -1,0 +1,138 @@
+# Azure DevOps pipeline — build and deploy the TMV Preventive Maintenance
+# Node app (api-server.js) to an Azure App Service on Linux.
+#
+# Prerequisites in Azure DevOps:
+#   - A Workload Identity Federation (Entra ID) service connection; put its NAME
+#     in the azureSubscription variable below (not the subscription GUID).
+#   - Its app registration needs Contributor on rg-tmv-infrastructure.
+#
+# Deployment uses Entra ID tokens via `az webapp deploy`, so SCM basic
+# authentication can stay DISABLED on the App Service.
+#
+# Prerequisites on the App Service (Linux, Node 24 LTS stack):
+#   - App setting  TMV_DB_PATH=/home/tmv.db   (persistent storage for SQLite)
+#   - App setting  WEBSITES_PORT is NOT needed; the app reads PORT from Azure.
+#   - App setting  SCM_DO_BUILD_DURING_DEPLOYMENT=false (we ship node_modules)
+# Try to setup the pipeline.
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    exclude:
+      - docs/**
+      - '**/*.md'
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  nodeVersion: '24.x'
+  azureSubscription: 'tmv-preventive-maintenance'
+  resourceGroup: 'rg-tmv-infrastructure'
+  webAppName: 'tmv-preventive-maintenance'
+  appStartupCommand: 'node api-server.js'
+  # Pinned: ubuntu-latest migrates to Ubuntu 26 on 2026-10-19 and better-sqlite3
+  # is compiled natively here, so the glibc version must stay predictable.
+  vmImageName: 'ubuntu-24.04'
+
+stages:
+  - stage: Build
+    displayName: Build and test
+    jobs:
+      - job: BuildJob
+        displayName: Build
+        pool:
+          vmImage: $(vmImageName)
+        steps:
+          - task: UseNode@1
+            displayName: Use Node $(nodeVersion)
+            inputs:
+              version: $(nodeVersion)
+
+          # better-sqlite3 is a native module: it must be compiled on Linux so
+          # the binary matches the App Service runtime.
+          - script: npm ci
+            displayName: npm ci
+
+          - script: npm test
+            displayName: Run tests
+
+          - task: CopyFiles@2
+            displayName: Stage deployment files
+            inputs:
+              sourceFolder: $(System.DefaultWorkingDirectory)
+              contents: |
+                **/*
+                !.git/**
+                !test/**
+                !docs/**
+                !updates/**
+                !expo-mobile-source/**
+                !tmv.db-shm
+                !tmv.db-wal
+                !*.log
+              targetFolder: $(Build.BinariesDirectory)
+
+          - task: ArchiveFiles@2
+            displayName: Archive application
+            inputs:
+              rootFolderOrFile: $(Build.BinariesDirectory)
+              includeRootFolder: false
+              archiveType: zip
+              archiveFile: $(Build.ArtifactStagingDirectory)/$(Build.BuildId).zip
+              replaceExistingArchive: true
+
+          - publish: $(Build.ArtifactStagingDirectory)/$(Build.BuildId).zip
+            artifact: drop
+            displayName: Publish artifact
+
+  - stage: Deploy
+    displayName: Deploy to Azure App Service
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployJob
+        displayName: Deploy
+        environment: 'tmv-production'
+        pool:
+          vmImage: $(vmImageName)
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: drop
+
+                - task: AzureCLI@2
+                  displayName: Configure and deploy $(webAppName)
+                  inputs:
+                    azureSubscription: $(azureSubscription)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+
+                      az webapp config appsettings set \
+                        -g "$(resourceGroup)" -n "$(webAppName)" \
+                        --settings \
+                          SCM_DO_BUILD_DURING_DEPLOYMENT=false \
+                          WEBSITE_NODE_DEFAULT_VERSION=~24 \
+                          TMV_DB_PATH=/home/tmv.db \
+                        --output none
+
+                      az webapp config set \
+                        -g "$(resourceGroup)" -n "$(webAppName)" \
+                        --linux-fx-version "NODE|24-lts" \
+                        --startup-file "$(appStartupCommand)" \
+                        --always-on true \
+                        --output none
+
+                      # Entra-token deployment; works with SCM basic auth disabled.
+                      az webapp deploy \
+                        -g "$(resourceGroup)" -n "$(webAppName)" \
+                        --src-path "$(Pipeline.Workspace)/drop/$(Build.BuildId).zip" \
+                        --type zip \
+                        --track-status false

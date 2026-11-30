@@ -87,7 +87,16 @@ function appAuthHeaders(extra){
 }
 function updateAppAuthUi(){
   var label = document.getElementById('appAuthUser');
-  if(label) label.textContent = APP_ROLE ? ((APP_ROLE === 'superuser' ? 'Superuser' : 'Manager') + (APP_USER ? ' — ' + APP_USER : '')) : '';
+  var roleNames = { superuser:'Superuser', manager:'Manager', technician:'Technician' };
+  if(label) label.textContent = APP_ROLE ? ((roleNames[APP_ROLE] || APP_ROLE) + (APP_USER ? ' — ' + APP_USER : '')) : '';
+}
+// Technicians: hide admin-only views and actions (dispatch/assign, Load Demo, Task.db).
+function applyAppRoleUi(){
+  var tech = APP_ROLE === 'technician';
+  ['tabTmv','tabDb','dispatchBtn','genBtn','demoBtn'].forEach(function(id){
+    var e=document.getElementById(id); if(e) e.style.display = tech ? 'none' : '';
+  });
+  document.querySelectorAll('[onclick="loadDemoFromToolbar(this)"]').forEach(function(e){ e.style.display = tech ? 'none' : ''; });
 }
 function showAppLogin(message){
   var overlay = document.getElementById('appLoginOverlay');
@@ -132,11 +141,16 @@ async function boot(){
     var sr=await fetch('/api/session',{headers:appAuthHeaders()});
     if(!sr.ok){ clearAppSession(); showAppLogin('Please sign in.'); return; }
     var sd=await sr.json();
-    APP_ROLE=sd.role||APP_ROLE; APP_USER=sd.name||APP_USER;
+    // Superusers and Managers get the full app. Technicians get the Tracker and Tech
+    // views for their own work orders (the server only returns theirs) and no admin actions.
+    if(['superuser','manager','technician'].indexOf(sd.role)<0){ clearAppSession(); showAppLogin('Please sign in.'); return; }
+    APP_ROLE=sd.role; APP_USER=sd.name||APP_USER;
     if(sd.idleMinutes) AUTH_IDLE_MS=Math.max(15,Number(sd.idleMinutes))*60*1000;
     sessionStorage.setItem('tmv_auth_role',APP_ROLE);
     sessionStorage.setItem('tmv_auth_name',APP_USER);
-    hideAppLogin(); updateAppAuthUi(); startAppIdleWatch();
+    hideAppLogin(); updateAppAuthUi(); applyAppRoleUi(); startAppIdleWatch();
+    // The Tech tab iframe may have loaded before sign-in; reload it so it uses this session.
+    var techFrame=document.getElementById('techFrame'); if(techFrame) techFrame.src='techindex.html';
     await loadConfig();
     loadPositions();
     await loadAssets();
@@ -153,12 +167,14 @@ async function boot(){
 function showViewFromHash(){
   var v = (location.hash||'').replace('#','');
   if(v!=='tracker' && v!=='tmv' && v!=='tech') v='tmv';
+  if(APP_ROLE==='technician' && v==='tmv') v='tracker';
   showView(v);
   if(v==='tracker') buildTracker();
 }
 
 async function loadAssignments(){
-  var r = await fetch('/api/assignments');
+  var r = await fetch('/api/assignments', { headers: appAuthHeaders() });
+  if(r.status===401){ clearAppSession(); assignments=[]; showAppLogin('Your sign-in expired. Please sign in again.'); return; }
   if(!r.ok) throw new Error('/api/assignments HTTP '+r.status);
   var d = await r.json();
   assignments = d.assignments || [];
@@ -343,12 +359,11 @@ function tShowAssignment(id){
   window.open('assign.html?id='+encodeURIComponent(id), '_blank');
 }
 async function tDeleteAssignment(id, tmv){
+  if(!isAdmin()){ alert('Only a Superuser or Manager can delete assignments.'); return; }
+  if(!APP_TOKEN){ alert('Sign in as a Superuser or Manager to delete.'); return; }
   if(!confirm('Delete assignment '+(tmv||id)+'?\n\nThis removes only this one record. It cannot be undone.')) return;
-  var user=sessionStorage.getItem('tmv_db_user'), pass=sessionStorage.getItem('tmv_db_pass');
-  if(!user||!pass){ alert('Admin login required to delete. Open Task.db once to authenticate.'); return; }
-  var token=btoa(user+':'+pass);
   try{
-    var r=await fetch('/api/assignments/'+encodeURIComponent(id), { method:'DELETE', headers:{'Authorization':'Bearer '+token} });
+    var r=await fetch('/api/assignments/'+encodeURIComponent(id), { method:'DELETE', headers:appAuthHeaders() });
     var d=await r.json();
     if(!r.ok) throw new Error(d.error||('HTTP '+r.status));
     await loadAssignments(); buildTracker();
@@ -408,7 +423,7 @@ function buildTracker(){
     +'<div class="pill"><b style="color:#d97706">'+counts.in_progress+'</b>In Progress</div>'
     +'<div class="pill"><b style="color:#16a34a">'+counts.completed+'</b>Completed</div>'
     +'<div class="pill"><b style="color:#dc2626">'+counts.rejected+'</b>Rejected</div>'
-    +'<div class="pill hint">'+(isAdmin()?'View / Delete enabled':'Read-only — admin manages')+'</div>';
+    +'<div class="pill hint">'+(isAdmin()?'View / Delete enabled':(APP_ROLE==='technician'?'Your assigned work orders — open the Tech tab to complete one':'Read-only — admin manages'))+'</div>';
 }
 ['filter','filterTech','filterGeo'].forEach(function(id){ var e=document.getElementById(id); if(e) e.addEventListener('change', buildTracker); });
 var _ft=document.getElementById('filterText'); if(_ft) _ft.addEventListener('input', buildTracker);
@@ -420,6 +435,7 @@ var _rs=document.getElementById('roleSel');
 if(_rs) _rs.addEventListener('change', function(){ ROLE=_rs.value; localStorage.setItem('tmv_role', ROLE); applyRole(); buildTracker(); });
 
 function showView(v){
+  if(APP_ROLE==='technician' && v==='tmv') v='tracker'; // dispatch view is Superuser/Manager only
   document.getElementById('viewTracker').classList.toggle('active', v==='tracker');
   document.getElementById('viewTmv').classList.toggle('active', v==='tmv');
   document.getElementById('viewTech').classList.toggle('active', v==='tech');
@@ -650,10 +666,11 @@ function copyMailTo(){
 async function assignToTech(){return assignAndGenerateReport();}
 
 async function loadDemo(){
+  if(!isAdmin()){ alert('Only a Superuser or Manager can load demo work orders.'); return; }
   var btn=document.getElementById('demoBtn');
   btn.disabled=true; btn.textContent='Working…';
   try{
-    var r=await fetch('/api/assignments/demo',{method:'POST'});
+    var r=await fetch('/api/assignments/demo',{method:'POST',headers:appAuthHeaders()});
     var d=await r.json();
     if(!r.ok) throw new Error(d.error||('HTTP '+r.status));
     var techUrl='http://'+location.host+'/tech';
@@ -671,6 +688,7 @@ function escHtml(s){return (s==null?'':String(s)).replace(/[&<>"]/g,c=>({'&':'&a
 
 function goDb(){
   if(!APP_TOKEN){ showAppLogin('Please sign in first.'); return; }
+  if(!isAdmin()){ alert('Task.db is for Superusers and Managers only.'); return; }
   window.location.assign('/db?session=1');
 }
 

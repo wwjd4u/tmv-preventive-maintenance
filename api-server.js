@@ -380,6 +380,65 @@ function isAdmin(token) {
   return !!s && (s.role === 'superuser' || s.role === 'manager');
 }
 
+// ── Role hierarchy helpers (Nov 30): Superuser > Manager > Technician ──
+// Recovery Superuser (ADMIN_USER / ADMIN_PASS) is the master account.
+function isRecoverySession(s) { return !!s && s.role === 'superuser' && s.authSource === 'recovery'; }
+function assignmentTechIdentity(a) {
+  const t = a && a.technician;
+  if (!t) return { name: '', username: '' };
+  if (typeof t === 'string') return { name: t.trim(), username: '' };
+  return { name: String(t.name || '').trim(), username: String(t.username || '').trim() };
+}
+// A technician owns a work order only when the stored technician identity matches
+// their session: by login username when the work order recorded one, else by name.
+function isAssignedToSession(a, s) {
+  if (!s || s.role !== 'technician') return false;
+  const id = assignmentTechIdentity(a);
+  if (id.username) return !!s.username && id.username === s.username;
+  return !!id.name && !!s.name && id.name === s.name;
+}
+function canChangeAssignment(a, s) {
+  if (!s) return false;
+  if (s.role === 'superuser' || s.role === 'manager') return true;
+  return isAssignedToSession(a, s);
+}
+function stripAccountSecrets(rec) {
+  if (!rec || typeof rec !== 'object') return rec;
+  const x = { ...rec };
+  delete x.password;
+  return x;
+}
+function publicAssignment(a) {
+  if (!a || typeof a !== 'object') return a;
+  const out = { ...a };
+  if (out.technician && typeof out.technician === 'object') {
+    out.technician = stripAccountSecrets(out.technician);
+    delete out.technician.role;
+  }
+  return out;
+}
+const SAFE_IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.avif'];
+function safeImageExt(name) {
+  const ext = path.extname(String(name || ''));
+  return SAFE_IMAGE_EXTS.indexOf(ext.toLowerCase()) >= 0 ? ext : '.jpg';
+}
+// Photo files must resolve to a plain file name directly inside UPLOADS_DIR.
+function safeUploadPath(name) {
+  const raw = String(name == null ? '' : name);
+  if (!raw || raw.length > 200 || raw.includes('..') || raw.includes('/') || raw.includes('\\') || raw.includes('\0') || path.isAbsolute(raw)) return null;
+  const root = path.resolve(UPLOADS_DIR);
+  const full = path.resolve(root, raw);
+  if (path.dirname(full) !== root) return null;
+  return full;
+}
+function safeUnlinkUpload(name, requiredPrefix) {
+  const fp = safeUploadPath(name);
+  if (!fp) return false;
+  if (requiredPrefix && path.basename(fp).indexOf(requiredPrefix) !== 0) return false;
+  try { if (fs.existsSync(fp)) { fs.unlinkSync(fp); return true; } } catch (e) { console.error('[uploads] unlink failed', e.message); }
+  return false;
+}
+
 // ── Password hashing (scrypt + per-user salt, constant-time compare) ──
 function hashPassword(pw) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -838,6 +897,18 @@ http.createServer((req, res) => {
   const isSuperuserReq = !!authSession && authSession.role === 'superuser';
   const isManagerReq = !!authSession && authSession.role === 'manager';
   const isAdminReq = isSuperuserReq || isManagerReq; // operational admin access
+  // 401 when nobody is signed in, 403 when signed in without the needed role.
+  function denyUnlessSignedIn() {
+    if (authSession) return false;
+    sendJson(res, 401, { error: 'Sign in required. Please sign in and try again.' });
+    return true;
+  }
+  function denyUnlessAdmin(what) {
+    if (isAdminReq) return false;
+    if (!authSession) sendJson(res, 401, { error: 'Sign in required. Please sign in as a Superuser or Manager and try again.' });
+    else sendJson(res, 403, { error: 'Only a Superuser or Manager can ' + what + '.' });
+    return true;
+  }
 
   // ── Superuser-only permanent audit log ─────────────────
   if (url.pathname === '/api/audit-log' && req.method === 'GET') {
@@ -852,7 +923,8 @@ http.createServer((req, res) => {
     const cfg = loadConfig() || {};
     const users = [];
     users.push({ key: '__recovery__', name: 'Recovery Superuser', username: ADMIN_USER, role: 'superuser', recovery: true, loginReady: !!(ADMIN_USER && ADMIN_PASS) });
-    (cfg.superusers || []).forEach(function(u){ users.push({ key: u.username || u.name, name: u.name || u.username || '', username: u.username || '', role: 'superuser', recovery: false, loginReady: !!(u.username && u.password) }); });
+    const callerIsRecovery = isRecoverySession(authSession);
+    (cfg.superusers || []).forEach(function(u){ users.push({ key: u.username || u.name, name: u.name || u.username || '', username: u.username || '', role: 'superuser', recovery: false, locked: !callerIsRecovery, loginReady: !!(u.username && u.password) }); });
     (cfg.managers || []).forEach(function(u){ users.push({ key: u.username || u.name, name: u.name || u.username || '', username: u.username || '', role: 'manager', recovery: false, loginReady: !!(u.username && u.password) }); });
     (cfg.technicians || []).forEach(function(raw){
       const u = typeof raw === 'string' ? { name: raw } : raw;
@@ -872,6 +944,9 @@ http.createServer((req, res) => {
         const nextRole = String(d.newRole || '').toLowerCase();
         const key = String(d.key || '').trim();
         if (key === '__recovery__') return sendJson(res, 400, { error: 'The Recovery Superuser role is locked.' });
+        if (sourceRole === 'superuser' && !isRecoverySession(authSession)) {
+          return sendJson(res, 403, { error: 'Only the Recovery Superuser can change another Superuser\'s role.' });
+        }
         if (!['superuser','manager','technician'].includes(sourceRole) || !['superuser','manager','technician'].includes(nextRole)) {
           return sendJson(res, 400, { error: 'Invalid role selection' });
         }
@@ -909,6 +984,16 @@ http.createServer((req, res) => {
           return sendJson(res, 400, { error: 'Set this person up as a Manager with a login password first, then promote to Superuser.' });
         }
 
+        // Extra Superusers may not touch any Superuser record, even through a name match.
+        if (!isRecoverySession(authSession)) {
+          const hitsSuperuser = cfg.superusers.some(function(raw){
+            const u = typeof raw === 'string' ? { name: raw } : raw;
+            return (u.username && rec.username && u.username === rec.username) ||
+                   (u.name && rec.name && u.name === rec.name) ||
+                   ((u.username || u.name) === key);
+          });
+          if (hitsSuperuser) return sendJson(res, 403, { error: 'This change would affect a Superuser account. Only the Recovery Superuser can do that.' });
+        }
         // Remove this identity from every role list before inserting the new role.
         // This makes the role change atomic and prevents stale duplicate records from
         // making a user appear to revert on the next reload.
@@ -957,7 +1042,29 @@ http.createServer((req, res) => {
   if (url.pathname === '/api/admin/db' && req.method === 'GET') {
     if (!isAdminReq) return sendJson(res, 401, { error: 'Manager or Superuser required' });
     const dump = db.getAdminDump();
-    return sendJson(res, 200, { ...dump, dbFile: DB_PATH, auth: { role: authSession.role, name: authSession.name } });
+    const cfg = { ...(dump.config || {}) };
+    const callerIsRecovery = isRecoverySession(authSession);
+    const callerKey = String(authSession.username || '');
+    cfg.technicians = (Array.isArray(cfg.technicians) ? cfg.technicians : []).map(t => typeof t === 'string' ? t : stripAccountSecrets(t));
+    cfg.managers = (Array.isArray(cfg.managers) ? cfg.managers : []).map(m => typeof m === 'string' ? m : stripAccountSecrets(m));
+    if (isSuperuserReq) {
+      cfg.superusers = (Array.isArray(cfg.superusers) ? cfg.superusers : []).map(function(u){
+        if (typeof u === 'string') return u;
+        const x = stripAccountSecrets(u);
+        x._canEdit = callerIsRecovery || String(x.username || x.name || '') === callerKey;
+        return x;
+      });
+    } else {
+      delete cfg.superusers;
+      delete cfg.roleAudit;
+    }
+    return sendJson(res, 200, {
+      ...dump,
+      config: cfg,
+      assignments: (dump.assignments || []).map(publicAssignment),
+      dbFile: DB_PATH,
+      auth: { role: authSession.role, name: authSession.name, username: authSession.username || '', authSource: authSession.authSource || 'account' }
+    });
   }
 
   // ── GET /api/admin/purge — wipe all temp records before production ──
@@ -1009,8 +1116,9 @@ http.createServer((req, res) => {
         } else {
           // Managers may operate Setup, but cannot modify Maintenance Categories
           // and cannot delete Setup data other than Technicians.
-          merged = { ...config, ...incoming };
-          merged.checklist = config.checklist || [];
+          // Only the lists below are taken from a Manager's save; every other key
+          // (checklist, roleAudit, Superuser-only settings) stays as stored.
+          merged = { ...config };
 
           const oldLoc = Array.isArray(config.locations) ? config.locations : [];
           const newLoc = Array.isArray(incoming.locations) ? incoming.locations : oldLoc;
@@ -1038,6 +1146,9 @@ http.createServer((req, res) => {
         merged.superusers = Array.isArray(config.superusers) ? config.superusers : [];
         merged.managers = Array.isArray(config.managers) ? config.managers : [];
         merged.technicians = Array.isArray(config.technicians) ? config.technicians : [];
+        // Role-change history is written only by PUT /api/user-roles.
+        if (Array.isArray(config.roleAudit)) merged.roleAudit = config.roleAudit;
+        else delete merged.roleAudit;
         const beforeAudit = auditConfigSummary(config);
         const afterAudit = auditConfigSummary(merged);
         const changedKeys = Object.keys(afterAudit).filter(k => JSON.stringify(beforeAudit[k]) !== JSON.stringify(afterAudit[k]));
@@ -1063,6 +1174,8 @@ http.createServer((req, res) => {
         const config = loadConfig() || {};
         const current = Array.isArray(config.superusers) ? config.superusers : [];
         const managers = Array.isArray(config.managers) ? config.managers : [];
+        const callerIsRecovery = isRecoverySession(authSession);
+        const callerKey = String(authSession.username || '').trim();
 
         if (incoming.length < current.length) {
           return sendJson(res, 400, { error: 'Remove Superusers through Security > User Roles.' });
@@ -1125,8 +1238,40 @@ http.createServer((req, res) => {
           };
         });
 
+        // Only Recovery may change another Superuser's account (details or password).
+        // An extra Superuser may still edit their own account and add a new one.
+        if (!callerIsRecovery) {
+          for (let i = 0; i < current.length; i++) {
+            const raw = current[i];
+            const prior = raw && typeof raw === 'object' ? raw : { name: String(raw || ''), username: String(raw || '') };
+            const priorKey = String(prior.username || prior.name || '').trim();
+            if (priorKey && priorKey === callerKey) continue;
+            const next = out[i] || {};
+            const priorUser = String(prior.username || '').trim();
+            const unchanged = next.username === priorUser &&
+              next.name === (String(prior.name || prior.username || '').trim() || next.username) &&
+              next.email === String(prior.email || '').trim() &&
+              next.phone === String(prior.phone || '').trim() &&
+              next.district === String(prior.district || '').trim() &&
+              next.password === prior.password;
+            if (!unchanged) {
+              return sendJson(res, 403, { error: 'Only the Recovery Superuser can change another Superuser\'s account. You can still edit your own.' });
+            }
+          }
+        }
+
         const merged = { ...config, superusers: out };
         saveConfig(merged);
+        // A password reset ends that Superuser's open sessions.
+        current.forEach((prior, i) => {
+          if (!prior || typeof prior !== 'object' || !out[i]) return;
+          if (prior.password && out[i].password !== prior.password) {
+            const who = prior.username || prior.name;
+            for (const [tok, sess] of authSessions.entries()) {
+              if (sess.role === 'superuser' && sess.authSource !== 'recovery' && sess.username === who) authSessions.delete(tok);
+            }
+          }
+        });
 
         auditEvent(
           authSession,
@@ -1183,20 +1328,17 @@ http.createServer((req, res) => {
     return;
   }
 
-  // ── PUT /api/managers — Superuser full control; Managers may add/update but not remove ──
+  // ── PUT /api/managers — Superusers only (create, edit, reset, remove Managers) ──
+  // Managers cannot change any Manager account, including adding new ones.
   if (url.pathname === '/api/managers' && req.method === 'PUT') {
-    if (!isAdminReq) return sendJson(res, 401, { error: 'Manager or Superuser required' });
+    if (!authSession) return sendJson(res, 401, { error: 'Sign in required. Please sign in as a Superuser and try again.' });
+    if (!isSuperuserReq) return sendJson(res, 403, { error: 'Only a Superuser can add, edit, reset, or remove Managers.' });
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
       try {
         const incoming = JSON.parse(body).managers || [];
         const current = (loadConfig() || {}).managers || [];
-        if (isManagerReq) {
-          const incomingKeys = new Set(incoming.map(m => m.username || m.name));
-          const removed = current.some(m => !incomingKeys.has(m.username || m.name));
-          if (removed) return sendJson(res, 403, { error: 'Managers may add or update managers but cannot delete managers' });
-        }
         const savedByName = {};
         current.forEach(m => { savedByName[m.username || m.name] = m; });
         const out = incoming.map(m => {
@@ -1216,6 +1358,15 @@ http.createServer((req, res) => {
         const config = loadConfig() || {};
         const merged = { ...config, managers: out };
         saveConfig(merged);
+        // Removed or renamed Managers lose their open sessions immediately.
+        const keptKeys = new Set(out.map(m => m.username || m.name));
+        current.forEach(m => {
+          const k = m && (m.username || m.name);
+          if (!k || keptKeys.has(k)) return;
+          for (const [tok, sess] of authSessions.entries()) {
+            if (sess.role === 'manager' && sess.username === k) authSessions.delete(tok);
+          }
+        });
         auditEvent(authSession, 'managers_updated', 'Managers',
           current.map(m => ({ name: m.name || '', username: m.username || '' })),
           out.map(m => ({ name: m.name || '', username: m.username || '' })),
@@ -1300,6 +1451,7 @@ http.createServer((req, res) => {
   // ── PUT /api/assets/:id — update asset (public for now) ──
   const putMatch = url.pathname.match(/^\/api\/assets\/(\d+)$/);
   if (putMatch && req.method === 'PUT') {
+    if (denyUnlessAdmin('edit assets')) return;
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
@@ -1325,10 +1477,7 @@ http.createServer((req, res) => {
     const target = assets.find(a => a.id === id);
     // Clean up associated photos
     if (target && target.photos) {
-      target.photos.forEach(p => {
-        const fp = path.join(UPLOADS_DIR, p);
-        if (fs.existsSync(fp)) fs.unlinkSync(fp);
-      });
+      target.photos.forEach(p => { safeUnlinkUpload(p, id + '_'); });
     }
     saveAssets(assets.filter(a => a.id !== id));
     auditEvent(authSession, 'asset_deleted', target ? (target.tmvId || target.name || String(id)) : String(id),
@@ -1339,6 +1488,7 @@ http.createServer((req, res) => {
   // ── POST /api/assets/:id/maintain — log maintenance (public) ─
   const maintMatch = url.pathname.match(/^\/api\/assets\/(\d+)\/maintain$/);
   if (maintMatch && req.method === 'POST') {
+    if (denyUnlessAdmin('log asset maintenance')) return;
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
@@ -1359,6 +1509,7 @@ http.createServer((req, res) => {
 
   // ── POST /api/inspection — log a full TMV inspection (public) ──
   if (url.pathname === '/api/inspection' && req.method === 'POST') {
+    if (denyUnlessAdmin('log inspections')) return;
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
@@ -1399,6 +1550,7 @@ http.createServer((req, res) => {
   // ── POST /api/assets/:id/photos — upload photo (public) ──
   const photoUploadMatch = url.pathname.match(/^\/api\/assets\/(\d+)\/photos$/);
   if (photoUploadMatch && req.method === 'POST') {
+    if (denyUnlessAdmin('add asset photos')) return;
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
@@ -1406,13 +1558,13 @@ http.createServer((req, res) => {
         const { data, name } = JSON.parse(body);
         if (!data) return sendJson(res, 400, { error: 'No image data' });
         const base64Data = data.replace(/^data:image\/\w+;base64,/, '');
-        const ext = path.extname(name || 'photo.jpg') || '.jpg';
-        const filename = `${photoUploadMatch[1]}_${Date.now()}${ext}`;
-        const filepath = path.join(UPLOADS_DIR, filename);
-        fs.writeFileSync(filepath, Buffer.from(base64Data, 'base64'));
         const assets = loadAssets();
         const idx = assets.findIndex(a => a.id === parseInt(photoUploadMatch[1]));
         if (idx === -1) return sendJson(res, 404, { error: 'Asset not found' });
+        const filename = `${photoUploadMatch[1]}_${Date.now()}${safeImageExt(name)}`;
+        const filepath = safeUploadPath(filename);
+        if (!filepath) return sendJson(res, 400, { error: 'Invalid photo filename' });
+        fs.writeFileSync(filepath, Buffer.from(base64Data, 'base64'));
         if (!assets[idx].photos) assets[idx].photos = [];
         assets[idx].photos.push(filename);
         saveAssets(assets);
@@ -1425,6 +1577,7 @@ http.createServer((req, res) => {
   // ── POST /api/assets/:id/photos/delete — delete photo ───
   const photoDelMatch = url.pathname.match(/^\/api\/assets\/(\d+)\/photos\/delete$/);
   if (photoDelMatch && req.method === 'POST') {
+    if (denyUnlessAdmin('delete asset photos')) return;
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
@@ -1434,11 +1587,11 @@ http.createServer((req, res) => {
         const assets = loadAssets();
         const idx = assets.findIndex(a => a.id === parseInt(photoDelMatch[1]));
         if (idx === -1) return sendJson(res, 404, { error: 'Asset not found' });
-        if (assets[idx].photos) {
-          assets[idx].photos = assets[idx].photos.filter(p => p !== photo);
-        }
-        const filepath = path.join(UPLOADS_DIR, photo);
-        if (fs.existsSync(filepath)) fs.unlinkSync(filepath);
+        const list = Array.isArray(assets[idx].photos) ? assets[idx].photos : [];
+        if (!safeUploadPath(photo)) return sendJson(res, 400, { error: 'Invalid photo filename' });
+        if (list.indexOf(photo) < 0) return sendJson(res, 404, { error: 'Photo not found on this asset' });
+        assets[idx].photos = list.filter(p => p !== photo);
+        safeUnlinkUpload(photo, photoDelMatch[1] + '_');
         saveAssets(assets);
         sendJson(res, 200, { ok: true });
       } catch(e) { sendJson(res, 400, { error: e.message }); }
@@ -1451,6 +1604,7 @@ http.createServer((req, res) => {
   // Combined workflow: one transaction, retry-safe, no automatic messages.
   // Same access policy as the existing assignment creation route.
   if (url.pathname === '/api/work-orders' && req.method === 'POST') {
+    if (denyUnlessAdmin('create work orders')) return;
     let body = '', tooLarge = false;
     req.on('data', chunk => {
       if (tooLarge) return;
@@ -1461,9 +1615,12 @@ http.createServer((req, res) => {
       if (tooLarge) return sendJson(res, 413, { error: 'Request too large' });
       try {
         const work = buildWorkOrder(JSON.parse(body), mergeTechPhones(loadConfig()));
+        // Never store the technician's login hash inside the work order.
+        work.technician = stripAccountSecrets(work.technician);
+        if (work.technician) delete work.technician.role;
         work.order = loadAssignments().filter(a => (a.technician?.name || a.technician) === work.technician.name).length;
         const saved = db.createWorkOrder(work);
-        sendJson(res, saved.replayed ? 200 : 201, { ok: true, ...saved, ticket: saved.assignment.report.text });
+        sendJson(res, saved.replayed ? 200 : 201, { ok: true, ...saved, assignment: publicAssignment(saved.assignment), ticket: saved.assignment.report.text });
       } catch (error) {
         sendJson(res, error.status || (error instanceof SyntaxError ? 400 : 500),
           { error: error.status || error instanceof SyntaxError ? error.message : 'Unable to save work order' });
@@ -1475,6 +1632,7 @@ http.createServer((req, res) => {
   // POST /api/assignments — create a work assignment (public; desktop admin)
   // Body: { tmv, vanType, location, technician, date, sections:[{title,items:[{label,type}]}] }
   if (url.pathname === '/api/assignments' && req.method === 'POST') {
+    if (denyUnlessAdmin('create work orders')) return;
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
@@ -1519,16 +1677,22 @@ http.createServer((req, res) => {
   }
 
   // GET /api/assignments — list all (desktop status board)
+  // Signed-in only. Technicians receive only the work orders assigned to them.
   if (url.pathname === '/api/assignments' && req.method === 'GET') {
-    return sendJson(res, 200, { assignments: loadAssignments() });
+    if (denyUnlessSignedIn()) return;
+    let list = loadAssignments();
+    if (!isAdminReq) list = list.filter(a => isAssignedToSession(a, authSession));
+    return sendJson(res, 200, { assignments: list.map(publicAssignment) });
   }
 
   // GET /api/assignments/:id — technician fetches their assignment
   const assignGet = url.pathname.match(/^\/api\/assignments\/([\w-]+)$/);
   if (assignGet && req.method === 'GET') {
+    if (denyUnlessSignedIn()) return;
     const assignments = loadAssignments();
     const a = assignments.find(x => x.id === assignGet[1]);
     if (!a) return sendJson(res, 404, { error: 'Assignment not found' });
+    if (!canChangeAssignment(a, authSession)) return sendJson(res, 403, { error: 'This work order is assigned to another technician.' });
 
     // Recover orphaned assignment photo references if an older client cleared
     // the photos array after the files were already uploaded. Assignment photo
@@ -1549,13 +1713,14 @@ http.createServer((req, res) => {
         console.error('[photos] recovery failed for', a.id, e.message);
       }
     }
-    return sendJson(res, 200, { assignment: a });
+    return sendJson(res, 200, { assignment: publicAssignment(a) });
   }
 
   // PUT /api/assignments/:id — technician saves progress / completes
   // Body: { status, results:[{title,items:[{label,type,value}]}], photos:[{file,caption}] }
   const assignPut = url.pathname.match(/^\/api\/assignments\/([\w-]+)$/);
   if (assignPut && req.method === 'PUT') {
+    if (denyUnlessSignedIn()) return;
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
@@ -1564,6 +1729,19 @@ http.createServer((req, res) => {
         const assignments = loadAssignments();
         const idx = assignments.findIndex(x => x.id === assignPut[1]);
         if (idx === -1) return sendJson(res, 404, { error: 'Assignment not found' });
+        const target = assignments[idx];
+        if (!canChangeAssignment(target, authSession)) return sendJson(res, 403, { error: 'You can only update work orders assigned to you.' });
+        if (!isAdminReq) {
+          // Technicians: progress, results, and their own photos only.
+          if (d.technician !== undefined || d.order !== undefined) return sendJson(res, 403, { error: 'Only a Superuser or Manager can reassign or reorder work orders.' });
+          if (d.status && ['in_progress', 'completed'].indexOf(d.status) < 0) return sendJson(res, 403, { error: 'Technicians can only start or complete a work order.' });
+          if (Array.isArray(d.photos)) {
+            d.photos = d.photos.filter(p => {
+              const f = p && typeof p === 'object' ? p.file : p;
+              return typeof f === 'string' && f.indexOf(target.id + '_') === 0 && !!safeUploadPath(f);
+            });
+          }
+        }
         if (d.status) assignments[idx].status = d.status;
         if (d.results) assignments[idx].results = d.results;
         if (Array.isArray(d.photos)) assignments[idx].photos = d.photos;
@@ -1575,7 +1753,7 @@ http.createServer((req, res) => {
         }
         if (d.status === 'completed') assignments[idx].completedAt = Date.now();
         saveAssignments(assignments);
-        sendJson(res, 200, { ok: true, assignment: assignments[idx] });
+        sendJson(res, 200, { ok: true, assignment: publicAssignment(assignments[idx]) });
       } catch (e) { sendJson(res, 400, { error: e.message }); }
     });
     return;
@@ -1584,6 +1762,7 @@ http.createServer((req, res) => {
   // ── PATCH /api/assignments/order — bulk-save drag reorder + reassignment ──
   // Body: { items: [{ id, technician, order }] }  (technician may be null/'' = Unassigned)
   if (url.pathname === '/api/assignments/order' && req.method === 'PATCH') {
+    if (denyUnlessAdmin('reassign or reorder work orders')) return;
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
@@ -1619,10 +1798,7 @@ http.createServer((req, res) => {
     const removed = assignments[idx];
     // Clean up associated photo files for this assignment only
     if (Array.isArray(removed.photos)) {
-      removed.photos.forEach(p => {
-        const fp = path.join(UPLOADS_DIR, p.file || p);
-        try { if (fp && fs.existsSync(fp)) fs.unlinkSync(fp); } catch (e) {}
-      });
+      removed.photos.forEach(p => { safeUnlinkUpload(p && typeof p === 'object' ? p.file : p, removed.id + '_'); });
     }
     assignments.splice(idx, 1);
     saveAssignments(assignments);
@@ -1632,6 +1808,7 @@ http.createServer((req, res) => {
   // POST /api/assignments/:id/photos — upload a photo (base64) for an assignment
   const assignPhoto = url.pathname.match(/^\/api\/assignments\/([\w-]+)\/photos$/);
   if (assignPhoto && req.method === 'POST') {
+    if (denyUnlessSignedIn()) return;
     let body = '';
     req.on('data', c => body += c);
     req.on('end', () => {
@@ -1639,12 +1816,14 @@ http.createServer((req, res) => {
         const { data, name, caption } = JSON.parse(body);
         if (!data) return sendJson(res, 400, { error: 'No image data' });
         const base64Data = data.replace(/^data:image\/\w+;base64,/, '');
-        const ext = path.extname(name || 'photo.jpg') || '.jpg';
-        const filename = `${assignPhoto[1]}_${Date.now()}${ext}`;
-        fs.writeFileSync(path.join(UPLOADS_DIR, filename), Buffer.from(base64Data, 'base64'));
         const assignments = loadAssignments();
         const idx = assignments.findIndex(x => x.id === assignPhoto[1]);
         if (idx === -1) return sendJson(res, 404, { error: 'Assignment not found' });
+        if (!canChangeAssignment(assignments[idx], authSession)) return sendJson(res, 403, { error: 'You can only add photos to work orders assigned to you.' });
+        const filename = `${assignPhoto[1]}_${Date.now()}${safeImageExt(name)}`;
+        const filepath = safeUploadPath(filename);
+        if (!filepath) return sendJson(res, 400, { error: 'Invalid photo filename' });
+        fs.writeFileSync(filepath, Buffer.from(base64Data, 'base64'));
         if (!assignments[idx].photos) assignments[idx].photos = [];
         assignments[idx].photos.push({ file: filename, caption: caption || '' });
         saveAssignments(assignments);
@@ -1656,6 +1835,7 @@ http.createServer((req, res) => {
 
   // POST /api/assignments/demo — seed sample demo work orders for testing
   if (url.pathname === '/api/assignments/demo' && req.method === 'POST') {
+    if (denyUnlessAdmin('load demo work orders')) return;
     const config = loadConfig();
     const allSecs = config.checklist || [];
     const pick = (titles) => allSecs.filter(s => titles.indexOf(s.title) >= 0)

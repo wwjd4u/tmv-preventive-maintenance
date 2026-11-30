@@ -92,6 +92,88 @@ footer a:active {
 </footer>
 
 <script>
+// ── Technician sign-in (same /api/login session as the main app) ──
+var TECH_TOKEN = sessionStorage.getItem('tmv_auth_token') || '';
+var techAfterLogin = function(){};
+function techHeaders(extra){ var h = Object.assign({}, extra || {}); if(TECH_TOKEN) h.Authorization = 'Bearer ' + TECH_TOKEN; return h; }
+function techClearSession(){
+  TECH_TOKEN = '';
+  sessionStorage.removeItem('tmv_auth_token');
+  sessionStorage.removeItem('tmv_auth_role');
+  sessionStorage.removeItem('tmv_auth_name');
+}
+function techSignedOut(msg){ techClearSession(); showTechLogin(msg || 'Please sign in.'); }
+function showTechLogin(msg){
+  var box = document.getElementById('techLogin');
+  if(!box){
+    box = document.createElement('div');
+    box.id = 'techLogin';
+    box.setAttribute('style','position:fixed;inset:0;z-index:200;background:rgba(245,246,248,.97);display:flex;align-items:center;justify-content:center;padding:20px');
+    var inStyle = 'display:block;width:100%;padding:11px;margin-bottom:8px;border:1px solid #ccc;border-radius:8px;font-size:15px';
+    box.innerHTML = '<form id="techLoginForm" style="background:#fff;border:1px solid #e3e3e3;border-radius:12px;padding:20px;width:100%;max-width:360px">'
+      + '<h2 style="margin:0 0 6px;font-size:18px">Sign in to your work orders</h2>'
+      + '<div id="techLoginMsg" style="color:#b91c1c;font-size:13px;min-height:18px;margin-bottom:8px"></div>'
+      + '<input id="techLoginUser" autocomplete="username" autocapitalize="none" placeholder="Username" style="'+inStyle+'">'
+      + '<input id="techLoginPass" type="password" autocomplete="current-password" placeholder="Password" style="'+inStyle+'">'
+      + '<button type="submit" style="width:100%;padding:12px;border:0;border-radius:8px;background:#812F2F;color:#fff;font-weight:700;font-size:15px">Sign In</button>'
+      + '</form>';
+    document.body.appendChild(box);
+    document.getElementById('techLoginForm').addEventListener('submit', function(e){ e.preventDefault(); doTechLogin(); });
+  }
+  box.style.display = 'flex';
+  document.getElementById('techLoginMsg').textContent = msg || '';
+}
+async function doTechLogin(){
+  var u = (document.getElementById('techLoginUser').value || '').trim();
+  var p = document.getElementById('techLoginPass').value || '';
+  document.getElementById('techLoginMsg').textContent = '';
+  try{
+    var r = await fetch('/api/login', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ username:u, password:p }) });
+    var d = await r.json();
+    if(!r.ok || !d.token) throw new Error(d.error || 'Invalid credentials');
+    TECH_TOKEN = d.token;
+    sessionStorage.setItem('tmv_auth_token', d.token);
+    sessionStorage.setItem('tmv_auth_role', d.role || '');
+    sessionStorage.setItem('tmv_auth_name', d.name || u);
+    document.getElementById('techLoginPass').value = '';
+    document.getElementById('techLogin').style.display = 'none';
+    showTechWho({ role:d.role, name:d.name || u });
+    techAfterLogin();
+  }catch(e){ document.getElementById('techLoginMsg').textContent = e.message || 'Sign-in failed'; }
+}
+function showTechWho(s){
+  var bar = document.getElementById('techWho');
+  if(!bar){
+    bar = document.createElement('div');
+    bar.id = 'techWho';
+    bar.setAttribute('style','max-width:560px;margin:8px auto 0;padding:0 14px;font-size:13px;color:#555;display:flex;gap:10px;align-items:center;justify-content:flex-end');
+    var hdr = document.querySelector('header');
+    if(hdr && hdr.parentNode) hdr.parentNode.insertBefore(bar, hdr.nextSibling); else document.body.insertBefore(bar, document.body.firstChild);
+  }
+  var names = { superuser:'Superuser', manager:'Manager', technician:'Technician' };
+  bar.textContent = 'Signed in: ' + ((s && s.name) || '') + ' (' + (names[s && s.role] || (s && s.role) || '') + ') ';
+  var out = document.createElement('a');
+  out.href = '#'; out.textContent = 'Sign out'; out.style.color = '#812F2F';
+  out.addEventListener('click', function(e){ e.preventDefault(); techLogout(); });
+  bar.appendChild(out);
+}
+function techLogout(){
+  var old = TECH_TOKEN;
+  if(old) fetch('/api/logout', { method:'POST', headers:{'Authorization':'Bearer '+old} }).catch(function(){});
+  techSignedOut('Signed out.');
+  var bar = document.getElementById('techWho'); if(bar) bar.textContent = '';
+}
+async function techAuthGate(onReady){
+  techAfterLogin = onReady;
+  if(!TECH_TOKEN){ showTechLogin(''); return; }
+  try{
+    var r = await fetch('/api/session', { headers: techHeaders() });
+    if(!r.ok){ techSignedOut('Please sign in.'); return; }
+    var d = await r.json();
+    showTechWho(d);
+    onReady();
+  }catch(e){ showTechLogin('Could not check sign-in: ' + (e.message || e)); }
+}
 var AID = location.pathname.split('/').pop();
 var ASSIGN = null;
 var PHOTOS = []; // {file, caption, local}
@@ -100,7 +182,8 @@ function esc(s){return (s==null?'':String(s)).replace(/[&<>"]/g,c=>({'&':'&amp;'
 
 async function load(){
   try{
-    var r = await fetch('/api/assignments/'+AID);
+    var r = await fetch('/api/assignments/'+AID, { headers: techHeaders() });
+    if(r.status===401){ techSignedOut('Your sign-in expired. Please sign in again.'); return; }
     var d = await r.json();
     if(!r.ok) throw new Error(d.error||'Not found');
     ASSIGN = d.assignment;
@@ -230,7 +313,8 @@ function onPick(e){
 }
 async function uploadPhoto(dataUrl,name){
   try{
-    var r=await fetch('/api/assignments/'+AID+'/photos',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({data:dataUrl,name:name,caption:''})});
+    var r=await fetch('/api/assignments/'+AID+'/photos',{method:'POST',headers:techHeaders({'Content-Type':'application/json'}),body:JSON.stringify({data:dataUrl,name:name,caption:''})});
+    if(r.status===401){ techSignedOut('Your sign-in expired. Sign in again, then re-add the photo.'); return; }
     var d=await r.json();
     if(!r.ok) throw new Error(d.error||'upload failed');
     // replace the local-only entry with server file
@@ -252,26 +336,29 @@ function renderPhotos(){
 function capPhoto(i,v){ if(PHOTOS[i]){PHOTOS[i].caption=v; save(); } }
 function delPhoto(i){
   var p=PHOTOS[i];
-  if(p&&p.file){ fetch('/api/assets/x/photos/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({photo:p.file})}).catch(function(){}); }
+  // Removing a photo drops it from this work order; the saved photo list is updated by save().
   PHOTOS.splice(i,1); save(); renderPhotos();
 }
 function save(){
   ensureResults();
   var payload={status:ASSIGN.status,results:ASSIGN.results,photos:PHOTOS.map(function(p){return {file:p.file,caption:p.caption||''};})};
-  fetch('/api/assignments/'+AID,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).catch(function(){});
+  fetch('/api/assignments/'+AID,{method:'PUT',headers:techHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)})
+    .then(function(r){ if(r.status===401) techSignedOut('Your sign-in expired. Sign in again; your last change may not be saved.'); })
+    .catch(function(){});
 }
 async function completeTask(){
   ensureResults();
   var payload={status:'completed',results:ASSIGN.results,photos:PHOTOS.map(function(p){return {file:p.file,caption:p.caption||''};})};
   try{
-    var r=await fetch('/api/assignments/'+AID,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    var r=await fetch('/api/assignments/'+AID,{method:'PUT',headers:techHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)});
+    if(r.status===401){ techSignedOut('Your sign-in expired. Sign in again, then tap Complete Task.'); return; }
     var d=await r.json();
     if(!r.ok) throw new Error(d.error||'save failed');
     ASSIGN=d.assignment;
     render();
   }catch(e){ alert('Could not complete: '+e.message); }
 }
-load();
+techAuthGate(load);
 </script>
 </body>
 </html>
